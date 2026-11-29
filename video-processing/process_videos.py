@@ -256,16 +256,15 @@ def build_filter_graph(
         "scale=in_range=full:out_range=tv,setparams=range=limited[covered]"
     )
 
-    # The uploaded creator watermark is a transparent PNG (996x260). Keep its
-    # aspect ratio, scale it to a modest width, and place it above the bottom
-    # UI/caption area. It is composited after the cover so it remains visible
-    # on frame zero as well.
+    # The MITY/Penguiny creator mark is a transparent portrait PNG. Keep it
+    # small and very subtle in the lower-left safe area, away from the right-side
+    # Reel controls. It is composited after the cover and remains visible on frame 0.
     bottom_watermark = (
         f"[3:v]scale={args.watermark_width}:-2:flags=lanczos,format=rgba,"
         f"colorchannelmixer=aa={args.watermark_opacity:.3f}[wm]"
     )
     watermark_overlay = (
-        f"[covered][wm]overlay=x=(W-w)/2:"
+        f"[covered][wm]overlay=x={args.watermark_x}:"
         f"y=H-h-{args.watermark_bottom_margin}:shortest=1:format=auto,"
         "format=yuv420p,setparams=range=limited[outv]"
     )
@@ -331,7 +330,7 @@ def process_one(
     print(f"Top overlay width: {args.overlay_width}px; position y={args.overlay_y}px")
     print(
         f"Bottom watermark: {args.watermark_width}px wide, "
-        f"{args.watermark_bottom_margin}px bottom margin, "
+        f"x={args.watermark_x}px, {args.watermark_bottom_margin}px bottom margin, "
         f"{args.watermark_opacity:.0%} opacity"
     )
     print(
@@ -406,12 +405,14 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--overlay-width", type=int, default=960,
                         help="Top green-screen overlay width in pixels; default 960.")
-    parser.add_argument("--watermark-width", type=int, default=540,
-                        help="Bottom creator watermark width in pixels; default 540.")
-    parser.add_argument("--watermark-bottom-margin", type=int, default=250,
-                        help="Gap between the bottom watermark and frame bottom; default 250px.")
-    parser.add_argument("--watermark-opacity", type=float, default=0.92,
-                        help="Bottom watermark opacity from 0 to 1; default 0.92.")
+    parser.add_argument("--watermark-width", type=int, default=160,
+                        help="Bottom creator watermark width in pixels; default 160.")
+    parser.add_argument("--watermark-x", type=int, default=40,
+                        help="Horizontal position of the bottom watermark in pixels; default 40.")
+    parser.add_argument("--watermark-bottom-margin", type=int, default=420,
+                        help="Gap between the bottom watermark and frame bottom; default 420px.")
+    parser.add_argument("--watermark-opacity", type=float, default=0.14,
+                        help="Bottom watermark opacity from 0 to 1; default 0.14.")
     parser.add_argument("--color-contrast", type=float, default=1.04,
                         help="Subtle color-grade contrast; default 1.04.")
     parser.add_argument("--color-saturation", type=float, default=1.08,
@@ -448,6 +449,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.overlay_width <= 0 or args.watermark_width <= 0:
         parser.error("Overlay widths must be positive")
+    if args.watermark_x < 0 or args.watermark_x + args.watermark_width > OUT_W:
+        parser.error("The watermark must fit horizontally inside the 1080px output frame")
     if args.watermark_bottom_margin < 0:
         parser.error("--watermark-bottom-margin cannot be negative")
     if not 0 <= args.watermark_opacity <= 1:
