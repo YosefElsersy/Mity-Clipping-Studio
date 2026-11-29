@@ -774,6 +774,7 @@ def launch_chrome() -> tuple[Any, Any]:
             user_data_dir=str(CHROME_PROFILE_DIR),
             channel="chrome",
             headless=False,
+            chromium_sandbox=True,
             no_viewport=True,
             args=["--start-maximized"],
         )
