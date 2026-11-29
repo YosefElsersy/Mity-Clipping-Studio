@@ -8,8 +8,10 @@ The account owner must sign in manually and explicitly authorize the schedule.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import shutil
 import sys
 import time
 from datetime import datetime, timedelta
@@ -19,9 +21,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 VIDEO_ROOT = ROOT / "video-processing"
 OUTPUT_DIR = VIDEO_ROOT / "output"
-REJECTED_DIR = VIDEO_ROOT / "input" / "rejected"
-ASSETS_DIR = VIDEO_ROOT / "input" / "assets"
-COVER_FILE = ASSETS_DIR / "cover.jpg"
 STATE_DIR = Path(__file__).resolve().parent
 STATE_FILE = STATE_DIR / "upload_state.json"
 CHROME_PROFILE_DIR = (
@@ -29,22 +28,25 @@ CHROME_PROFILE_DIR = (
 )
 INSTAGRAM_URL = "https://www.instagram.com/"
 VIDEO_EXTENSIONS = {".mp4"}
-MIN_OUTPUT = 120
-MIN_REJECTED = 38
+MIN_OUTPUT = 137
 SECONDS_BETWEEN_POSTS = 30
 UI_TIMEOUT_MS = 30_000
 POST_CONFIRM_TIMEOUT_MS = 90_000
 
+_HASH_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
+
 # Exact sequence supplied by the project owner.
 # The output batches total 99 videos (19 + 20 + 20 + 20 + 20), not 120.
+# All seven batches use processed videos from output/.
+# Processed videos already contain their cover as the first frame.
 BATCH_PLAN: list[dict[str, Any]] = [
-    {"label": "Rejected batch 1", "folder": "rejected", "count": 19, "wait_after": 2 * 60 * 60},
-    {"label": "Rejected batch 2", "folder": "rejected", "count": 19, "wait_after": 4 * 60 * 60},
-    {"label": "Output batch 1", "folder": "output", "count": 19, "wait_after": 3 * 60 * 60},
-    {"label": "Output batch 2", "folder": "output", "count": 20, "wait_after": 4 * 60 * 60},
-    {"label": "Output batch 3", "folder": "output", "count": 20, "wait_after": 2 * 60 * 60},
-    {"label": "Output batch 4", "folder": "output", "count": 20, "wait_after": 2 * 60 * 60},
-    {"label": "Output batch 5", "folder": "output", "count": 20, "wait_after": 0},
+    {"label": "Output batch 1", "folder": "output", "count": 19, "wait_after": 2 * 60 * 60},
+    {"label": "Output batch 2", "folder": "output", "count": 19, "wait_after": 4 * 60 * 60},
+    {"label": "Output batch 3", "folder": "output", "count": 19, "wait_after": 3 * 60 * 60},
+    {"label": "Output batch 4", "folder": "output", "count": 20, "wait_after": 4 * 60 * 60},
+    {"label": "Output batch 5", "folder": "output", "count": 20, "wait_after": 2 * 60 * 60},
+    {"label": "Output batch 6", "folder": "output", "count": 20, "wait_after": 2 * 60 * 60},
+    {"label": "Output batch 7", "folder": "output", "count": 20, "wait_after": 0},
 ]
 
 
@@ -79,9 +81,15 @@ def list_videos(folder: Path) -> list[Path]:
 
 def new_state() -> dict[str, Any]:
     return {
-        "version": 1,
+        "version": 2,
+        "schedule_id": "output_only_content_v2",
         "created_at": stamp(),
-        "completed": [],
+        "campaign_id": stamp(),
+        "published_hashes": [],
+        "campaign_completed": [],
+        "campaign_manifest": None,
+        "campaign_history": [],
+        "legacy_history": [],
         "pending": None,
         "next_batch_index": 0,
         "next_batch_at": None,
@@ -91,20 +99,66 @@ def new_state() -> dict[str, Any]:
 def load_state() -> dict[str, Any]:
     if not STATE_FILE.exists():
         return new_state()
+
     try:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("version") != 1:
-            raise ValueError("unsupported upload state format")
-        data.setdefault("completed", [])
-        data.setdefault("pending", None)
-        data.setdefault("next_batch_index", 0)
-        data.setdefault("next_batch_at", None)
-        return data
     except Exception as exc:
         raise UploadError(
             f"Cannot read upload progress file {STATE_FILE}: {exc}. "
             "Do not delete it until you confirm which Reels were published."
         ) from exc
+
+    if not isinstance(data, dict):
+        raise UploadError("The upload progress file has an invalid structure. No changes were made.")
+
+    version = data.get("version")
+    if version == 1:
+        legacy_pending = data.get("pending")
+        if legacy_pending:
+            raise UploadError(
+                "The old upload state contains an unresolved pending Reel: "
+                f"{legacy_pending}. Inspect Instagram and resolve this old pending post before migration. "
+                "No state was changed."
+            )
+
+        backup = Path("/tmp") / (
+            "upload_state.json.before-content-id-migration-"
+            + datetime.now().strftime("%Y%m%d-%H%M%S")
+            + ".bak"
+        )
+        shutil.copy2(STATE_FILE, backup)
+        legacy_record = {
+            "migrated_at": stamp(),
+            "old_schedule_id": data.get("schedule_id", "legacy_mixed_schedule"),
+            "old_created_at": data.get("created_at"),
+            "old_completed_filename_keys": list(data.get("completed", [])),
+            "old_next_batch_index": int(data.get("next_batch_index", 0)),
+            "old_next_batch_at": data.get("next_batch_at"),
+        }
+        migrated = new_state()
+        migrated["legacy_history"] = [legacy_record]
+        save_state(migrated)
+        print("Legacy filename-based upload history was archived without being used to skip new videos.")
+        print(f"Archived legacy confirmed records: {len(legacy_record['old_completed_filename_keys'])}")
+        print(f"State backup: {backup}")
+        return migrated
+
+    if version != 2 or data.get("schedule_id") != "output_only_content_v2":
+        raise UploadError(
+            f"Unsupported upload-state version or schedule: version={version}, "
+            f"schedule={data.get('schedule_id')}. No changes were made."
+        )
+
+    data.setdefault("published_hashes", [])
+    data.setdefault("campaign_completed", [])
+    data.setdefault("campaign_manifest", None)
+    data.setdefault("campaign_history", [])
+    data.setdefault("legacy_history", [])
+    data.setdefault("pending", None)
+    data.setdefault("next_batch_index", 0)
+    data.setdefault("next_batch_at", None)
+    data.setdefault("campaign_id", stamp())
+    return data
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -114,8 +168,29 @@ def save_state(state: dict[str, Any]) -> None:
     temp.replace(STATE_FILE)
 
 
+_HASH_CHUNK_SIZE = 1024 * 1024
+
+
 def file_key(folder_name: str, path: Path) -> str:
-    return f"{folder_name}/{path.name}"
+    stat = path.stat()
+    resolved = str(path.resolve())
+    cache_key = (
+        resolved,
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+    digest = _HASH_CACHE.get(cache_key)
+    if digest is None:
+        hasher = hashlib.sha256()
+        with path.open("rb") as video_file:
+            for chunk in iter(lambda: video_file.read(_HASH_CHUNK_SIZE), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+        _HASH_CACHE[cache_key] = digest
+    return f"{folder_name}:sha256:{digest}"
 
 
 def ask_caption() -> str:
@@ -139,10 +214,13 @@ def ask_caption() -> str:
     return caption
 
 
-def print_plan(output_count: int, rejected_count: int) -> None:
+def print_plan(output_count: int, eligible_count: int, active_remaining: int | None = None) -> None:
     print("\n=== INVENTORY CHECK ===")
-    print(f"Output videos:  {output_count} (minimum required: {MIN_OUTPUT})")
-    print(f"Rejected videos:{rejected_count:>4} (minimum required: {MIN_REJECTED})")
+    print(f"Output MP4 files found: {output_count}")
+    print(f"New unique videos available: {eligible_count}")
+    if active_remaining is not None:
+        print(f"Current campaign videos not yet published: {active_remaining} / 137")
+    print("Rejected videos: not used by the uploader")
     print("\n=== SCHEDULE ===")
     for index, batch in enumerate(BATCH_PLAN, start=1):
         wait = int(batch["wait_after"])
@@ -151,47 +229,100 @@ def print_plan(output_count: int, rejected_count: int) -> None:
             f"Batch {index}: {batch['label']:<17} "
             f"{batch['count']:>2} videos | wait after batch: {wait_text}"
         )
-    output_scheduled = sum(int(b["count"]) for b in BATCH_PLAN if b["folder"] == "output")
-    rejected_scheduled = sum(int(b["count"]) for b in BATCH_PLAN if b["folder"] == "rejected")
+    total_scheduled = sum(int(batch["count"]) for batch in BATCH_PLAN)
     print("\n=== TOTALS ===")
-    print(f"Scheduled from rejected: {rejected_scheduled}")
-    print(f"Scheduled from output:   {output_scheduled}")
-    print(f"Total scheduled:          {output_scheduled + rejected_scheduled}")
-    print(
-        f"Output reserve at minimum inventory: {MIN_OUTPUT - output_scheduled} videos "
-        "(the supplied schedule does not use all 120 output videos)."
-    )
+    print(f"Scheduled from output:   {total_scheduled}")
+    print("Scheduled from rejected: 0")
+    print(f"Total scheduled:          {total_scheduled}")
+    print("External cover upload: disabled; output videos already contain their cover.")
+    print("Duplicate detection: SHA-256 content fingerprints.")
     print("Total inter-batch waiting time: 17 hours.")
 
 
-def preflight() -> tuple[list[Path], list[Path]]:
-    rejected = list_videos(REJECTED_DIR)
+def output_index(output: list[Path]) -> dict[str, Path]:
+    indexed: dict[str, Path] = {}
+    for video in output:
+        indexed.setdefault(file_key("output", video), video)
+    return indexed
+
+
+def preflight(state: dict[str, Any]) -> list[Path]:
     output = list_videos(OUTPUT_DIR)
-    print_plan(len(output), len(rejected))
-    if len(output) < MIN_OUTPUT or len(rejected) < MIN_REJECTED:
+    indexed = output_index(output)
+    published = set(state.get("published_hashes", []))
+    manifest = state.get("campaign_manifest")
+
+    if manifest:
+        if len(manifest) != 137 or len(set(manifest)) != 137:
+            raise UploadError("The saved campaign manifest is invalid. No browser was launched.")
+        missing = [key for key in manifest if key not in indexed]
+        if missing:
+            raise UploadError(
+                f"{len(missing)} video(s) from the saved campaign are missing or have changed. "
+                "Restore the original files before resuming. No browser was launched."
+            )
+        eligible_count = sum(1 for key in manifest if key not in published)
+        active_remaining = eligible_count
+    else:
+        eligible_count = sum(1 for key in indexed if key not in published)
+        active_remaining = None
+
+    print_plan(len(output), eligible_count, active_remaining)
+    if len(output) < MIN_OUTPUT:
         raise UploadError(
-            "Inventory requirements are not met. Need at least 120 MP4 files in output/ "
-            "and 38 MP4 files in input/rejected/. Chrome was not launched."
+            f"Inventory requirements are not met. Need at least {MIN_OUTPUT} MP4 files in output/. "
+            "The Rejected folder and external cover are not used. Chrome was not launched."
         )
-    if not COVER_FILE.is_file():
-        raise UploadError(f"Required cover for rejected videos was not found: {COVER_FILE}")
-    # The requested schedule uses exactly 38 rejected and 99 output videos.
-    if len(rejected) < 38 or len(output) < 99:
-        raise UploadError("Not enough videos for the exact batch schedule.")
-    return rejected, output
+    if not manifest and eligible_count < MIN_OUTPUT:
+        raise UploadError(
+            f"Only {eligible_count} unique, unpublished video(s) are available; "
+            f"the new campaign requires {MIN_OUTPUT}. Previously published content is excluded. "
+            "Chrome was not launched."
+        )
+    return output
 
 
-def select_batch_files(rejected: list[Path], output: list[Path], batch_index: int) -> list[Path]:
+def ensure_campaign_manifest(output: list[Path], state: dict[str, Any]) -> list[Path]:
+    indexed = output_index(output)
+    manifest = state.get("campaign_manifest")
+
+    if manifest is None:
+        published = set(state.get("published_hashes", []))
+        eligible_keys = [key for key in indexed if key not in published]
+        if len(eligible_keys) < MIN_OUTPUT:
+            raise UploadError(
+                f"Only {len(eligible_keys)} unique, unpublished video(s) are available; "
+                f"{MIN_OUTPUT} are required. No upload was started."
+            )
+        manifest = eligible_keys[:MIN_OUTPUT]
+        if len(set(manifest)) != MIN_OUTPUT:
+            raise UploadError("The candidate campaign contains duplicate video content. No upload was started.")
+        state["campaign_manifest"] = manifest
+        state["campaign_id"] = stamp()
+        state["campaign_completed"] = []
+        state["next_batch_index"] = 0
+        state["next_batch_at"] = None
+        save_state(state)
+        print(f"Saved a fixed campaign manifest with {len(manifest)} unique videos.")
+
+    if len(manifest) != MIN_OUTPUT or len(set(manifest)) != MIN_OUTPUT:
+        raise UploadError("The saved campaign manifest is invalid. No upload was started.")
+    missing = [key for key in manifest if key not in indexed]
+    if missing:
+        raise UploadError(
+            f"{len(missing)} campaign video(s) are missing or changed. "
+            "Restore the original output files before resuming."
+        )
+    return [indexed[key] for key in manifest]
+
+
+def select_batch_files(campaign_files: list[Path], batch_index: int) -> list[Path]:
     batch = BATCH_PLAN[batch_index]
-    folder_name = str(batch["folder"])
-    source = rejected if folder_name == "rejected" else output
-    offset = sum(
-        int(item["count"])
-        for item in BATCH_PLAN[:batch_index]
-        if item["folder"] == folder_name
-    )
+    if str(batch["folder"]) != "output":
+        raise UploadError("Invalid schedule configuration: every batch must use output/.")
+    offset = sum(int(item["count"]) for item in BATCH_PLAN[:batch_index])
     count = int(batch["count"])
-    selected = source[offset : offset + count]
+    selected = campaign_files[offset : offset + count]
     if len(selected) != count:
         raise UploadError(f"{batch['label']} expected {count} files but found {len(selected)}.")
     return selected
@@ -681,10 +812,11 @@ def prepare_login(context: Any) -> Any:
 
 def upload_one(context: Any, login_page: Any, video_path: Path, folder_name: str, caption: str, state: dict[str, Any]) -> None:
     key = file_key(folder_name, video_path)
-    if key in state.get("completed", []):
-        print(f"[ALREADY POSTED — SKIP] {key}")
+    display_key = f"{folder_name}/{video_path.name}"
+    if key in state.get("published_hashes", []):
+        print(f"[ALREADY PUBLISHED — SKIP] {display_key}")
         return
-    state["pending"] = key
+    state["pending"] = {"key": key, "display": display_key}
     save_state(state)
     page = context.new_page()  # a fresh tab for each Reel; the login tab stays untouched
     try:
@@ -705,11 +837,8 @@ def upload_one(context: Any, login_page: Any, video_path: Path, folder_name: str
         set_portrait_9_16(page)
         click_next(page)
 
-        # Edit stage: only unprocessed/rejected files need the external cover.
-        if folder_name == "rejected":
-            visible_text_locator(page, "Cover photo")
-            set_file_from_computer(page, COVER_FILE, last_button=True)
-            page.wait_for_timeout(1500)
+        # Processed output videos already contain the cover in their first frame.
+        # No external cover image is uploaded.
 
         click_next(page)
         fill_caption(page, caption)
@@ -718,19 +847,22 @@ def upload_one(context: Any, login_page: Any, video_path: Path, folder_name: str
 
         # The user authorized the whole schedule with the PUBLISH confirmation.
         click_text(page, "Share", last=True)
-        print(f"[SHARE CLICKED] {key}")
+        print(f"[SHARE CLICKED] {display_key}")
 
         if not wait_for_publish_confirmation(page, video_path):
             raise UploadError(
-                f"Instagram did not confirm publication of {key}. The uploader stopped; inspect the post before retrying."
+                f"Instagram did not confirm publication of {display_key}. The uploader stopped; inspect the post before retrying."
             )
-        completed = set(state.get("completed", []))
-        completed.add(key)
-        state["completed"] = sorted(completed)
+        published = set(state.get("published_hashes", []))
+        published.add(key)
+        state["published_hashes"] = sorted(published)
+        campaign_completed = set(state.get("campaign_completed", []))
+        campaign_completed.add(key)
+        state["campaign_completed"] = sorted(campaign_completed)
         state["pending"] = None
         state["last_published_at"] = stamp()
         save_state(state)
-        print(f"[PUBLISHED CONFIRMED] {key}")
+        print(f"[PUBLISHED CONFIRMED] {display_key}")
     except Exception as exc:
         screenshot = Path("/tmp") / f"mity-upload-error-{int(time.time())}.png"
         try:
@@ -738,7 +870,7 @@ def upload_one(context: Any, login_page: Any, video_path: Path, folder_name: str
             print(f"Diagnostic screenshot: {screenshot}")
         except Exception:
             pass
-        print(f"[STOPPED] {key}: {exc}")
+        print(f"[STOPPED] {display_key}: {exc}")
         print("No automatic retry will be attempted. Check Instagram manually to avoid duplicate posts.")
         raise
     else:
@@ -749,12 +881,22 @@ def resolve_pending(state: dict[str, Any]) -> None:
     pending = state.get("pending")
     if not pending:
         return
-    print(f"\nA previous run stopped while processing: {pending}")
+    if not isinstance(pending, dict) or not pending.get("key"):
+        raise UploadError(
+            "The pending upload record has an unsupported legacy format. "
+            "Do not clear it manually; inspect Instagram and review the saved state first."
+        )
+    pending_key = str(pending["key"])
+    pending_display = str(pending.get("display", "previous Reel"))
+    print(f"\nA previous run stopped while processing: {pending_display}")
     answer = input("Did that Reel finish publishing on Instagram? Type YES or NO: ").strip().upper()
     if answer == "YES":
-        completed = set(state.get("completed", []))
-        completed.add(pending)
-        state["completed"] = sorted(completed)
+        published = set(state.get("published_hashes", []))
+        published.add(pending_key)
+        state["published_hashes"] = sorted(published)
+        campaign_completed = set(state.get("campaign_completed", []))
+        campaign_completed.add(pending_key)
+        state["campaign_completed"] = sorted(campaign_completed)
         state["pending"] = None
         save_state(state)
         print("Recorded as published; it will not be uploaded again.")
@@ -768,57 +910,68 @@ def resolve_pending(state: dict[str, Any]) -> None:
 
 def choose_campaign_state(state: dict[str, Any]) -> dict[str, Any]:
     next_batch = int(state.get("next_batch_index", 0))
-    completed_count = len(state.get("completed", []))
-    if completed_count == 0 and next_batch == 0 and not state.get("pending"):
+    campaign_completed_count = len(state.get("campaign_completed", []))
+    has_manifest = bool(state.get("campaign_manifest"))
+    has_progress = bool(
+        campaign_completed_count or next_batch or state.get("pending")
+        or state.get("next_batch_at") or has_manifest
+    )
+    if not has_progress:
         return state
-    print(f"\nSaved upload progress: {completed_count} confirmed Reel(s); next batch index: {next_batch + 1}.")
-    choice = input("Type RESUME to continue this schedule, or NEW to start a fresh schedule: ").strip().upper()
+
+    print(f"\nCampaign ID: {state.get('campaign_id', 'unknown')}")
+    print(f"Saved campaign progress: {campaign_completed_count} confirmed Reel(s); next batch index: {next_batch + 1}.")
+    choice = input("Type RESUME to continue this campaign, or NEW to prepare a new campaign: ").strip().upper()
     if choice == "RESUME":
         return state
     if choice == "NEW":
-        if input("This clears only the local upload history. Type RESET to confirm: ").strip().upper() != "RESET":
-            raise UploadError("Fresh schedule cancelled.")
-        state = new_state()
+        if state.get("pending"):
+            raise UploadError("Resolve the pending Reel first. Choose RESUME and answer the pending-post question.")
+        if input("This archives the current campaign and preserves all published-content fingerprints. Type RESET to confirm: ").strip().upper() != "RESET":
+            raise UploadError("Fresh campaign cancelled.")
+        history = list(state.get("campaign_history", []))
+        history.append({
+            "campaign_id": state.get("campaign_id"),
+            "archived_at": stamp(),
+            "manifest": list(state.get("campaign_manifest") or []),
+            "completed_hashes": list(state.get("campaign_completed", [])),
+            "next_batch_index": next_batch,
+            "next_batch_at": state.get("next_batch_at"),
+        })
+        state["campaign_history"] = history
+        state["campaign_id"] = stamp()
+        state["campaign_manifest"] = None
+        state["campaign_completed"] = []
+        state["next_batch_index"] = 0
+        state["next_batch_at"] = None
         save_state(state)
         return state
     raise UploadError("Type RESUME or NEW. Nothing was published.")
 
 
-def run_test_one(context: Any, login_page: Any, rejected: list[Path], caption: str, state: dict[str, Any]) -> None:
-    if not rejected:
-        raise UploadError("No rejected video is available for a one-Reel test.")
-    video = next((p for p in rejected if file_key("rejected", p) not in set(state.get("completed", []))), None)
+def run_test_output(context: Any, login_page: Any, campaign_files: list[Path], caption: str, state: dict[str, Any]) -> None:
+    video = next(
+        (p for p in campaign_files if file_key("output", p) not in set(state.get("published_hashes", []))),
+        None,
+    )
     if video is None:
-        raise UploadError("All rejected videos in the current inventory are already marked as published.")
-    print(f"\nOne-Reel REJECTED test: {video.name}")
-    print(f"External cover: {COVER_FILE}")
-    if input("Type POST ONE to publish this single test Reel: ").strip() != "POST ONE":
-        raise UploadError("One-Reel test cancelled.")
-    upload_one(context, login_page, video, "rejected", caption, state)
-
-
-def run_test_output(context: Any, login_page: Any, output: list[Path], caption: str, state: dict[str, Any]) -> None:
-    if not output:
-        raise UploadError("No processed video is available in output/ for a one-Reel test.")
-    video = next((p for p in output if file_key("output", p) not in set(state.get("completed", []))), None)
-    if video is None:
-        raise UploadError("All output videos in the current inventory are already marked as published.")
+        raise UploadError("All videos in the active campaign have already been published.")
     print(f"\nOne-Reel OUTPUT test: {video.name}")
     print("External cover: SKIPPED — this processed video already contains its cover.")
+    print("This test Reel counts as one of the 137 videos in the active campaign.")
     if input("Type POST ONE to publish this single test Reel: ").strip() != "POST ONE":
         raise UploadError("One-Reel test cancelled.")
     upload_one(context, login_page, video, "output", caption, state)
 
 
-def run_full_schedule(context: Any, login_page: Any, rejected: list[Path], output: list[Path], caption: str, state: dict[str, Any]) -> None:
+def run_full_schedule(context: Any, login_page: Any, output: list[Path], caption: str, state: dict[str, Any]) -> None:
     resolve_pending(state)
+    campaign_files = ensure_campaign_manifest(output, state)
     start_index = int(state.get("next_batch_index", 0))
     if start_index >= len(BATCH_PLAN):
-        print("The saved schedule is already complete. No new posts were started.")
+        print("The saved campaign is already complete. No new posts were started.")
         return
 
-    # If the process was stopped during an inter-batch countdown, honor the
-    # saved wall-clock deadline instead of starting the next batch immediately.
     saved_deadline = state.get("next_batch_at")
     if saved_deadline:
         target_time = datetime.fromisoformat(str(saved_deadline))
@@ -829,16 +982,17 @@ def run_full_schedule(context: Any, login_page: Any, rejected: list[Path], outpu
 
     for batch_index in range(start_index, len(BATCH_PLAN)):
         batch = BATCH_PLAN[batch_index]
-        batch_files = select_batch_files(rejected, output, batch_index)
-        folder_name = str(batch["folder"])
-        pending_files = [p for p in batch_files if file_key(folder_name, p) not in set(state.get("completed", []))]
+        batch_files = select_batch_files(campaign_files, batch_index)
+        folder_name = "output"
+        published = set(state.get("published_hashes", []))
+        pending_files = [p for p in batch_files if file_key(folder_name, p) not in published]
         print(f"\n=== BATCH {batch_index + 1}/7: {batch['label']} ===")
         print(f"Target count: {batch['count']} | Remaining in this batch: {len(pending_files)}")
         for index, video in enumerate(pending_files, start=1):
             print(f"\nUploading {index}/{len(pending_files)} in this batch: {video.name}")
             upload_one(context, login_page, video, folder_name, caption, state)
             if index < len(pending_files):
-                countdown(SECONDS_BETWEEN_POSTS, "Short interval before the next upload (not a bypass or rate-limit workaround).")
+                countdown(SECONDS_BETWEEN_POSTS, "Short interval before the next upload.")
 
         next_index = batch_index + 1
         wait_after = int(batch["wait_after"])
@@ -859,55 +1013,52 @@ def run_full_schedule(context: Any, login_page: Any, rejected: list[Path], outpu
             save_state(state)
 
     print("\nALL SCHEDULED BATCHES FINISHED.")
-    print("The schedule used 38 rejected videos and 99 output videos.")
-    print("The output folder's remaining videos were intentionally left untouched.")
+    print("The campaign used 137 unique processed videos from output/ only.")
+    print("No external cover image was uploaded.")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Attended Instagram desktop Reel upload schedule.")
-    parser.add_argument("--plan-only", action="store_true", help="Ask for caption, verify inventory, and show the exact schedule without opening Chrome.")
-    parser.add_argument("--test-one", action="store_true", help="Publish one rejected Reel as a controlled workflow test.")
-    parser.add_argument("--test-output", action="store_true", help="Publish one processed output Reel without uploading an external cover.")
+    parser.add_argument("--plan-only", action="store_true", help="Ask for caption, inspect content identities, and show the schedule without opening Chrome.")
+    parser.add_argument("--test-output", action="store_true", help="Publish one output Reel from the active 137-video campaign.")
     args = parser.parse_args()
 
     print("\nIMPORTANT: This is experimental browser UI automation, not an official Instagram publishing integration.")
     print("Instagram's Terms restrict automated access without express permission. Account restrictions are possible.")
     print("The script will not bypass CAPTCHA, login challenges, checkpoints, or activity warnings.")
-    caption = ask_caption()  # user's requested first interaction
+    caption = ask_caption()
 
-    rejected, output = preflight()
+    state = load_state()
+    output = preflight(state)
     if args.plan_only:
         print("\nPLAN ONLY: no Chrome window opened and no content published.")
         return 0
 
-    state = load_state()
-    if not (args.test_one or args.test_output):
+    if not args.test_output:
         state = choose_campaign_state(state)
-    # The risk notice is displayed above. A single action-specific confirmation
-    # (POST ONE for test mode or PUBLISH for the full schedule) authorizes posting.
 
-    if not (args.test_one or args.test_output):
-        print("\nThis run will publish up to 137 Reels in 7 batches over the supplied schedule.")
+    if not args.test_output:
+        print("\nThis run will publish up to 137 unique processed Reels from output/ in 7 batches.")
         print("The repeated caption will be used for every Reel in this run.")
         if input("Type PUBLISH to authorize the full schedule: ").strip() != "PUBLISH":
             print("Cancelled. No browser was opened.")
             return 0
+
+    # Freeze the exact 137 content identities only after authorization,
+    # but before opening Chrome or starting any upload.
+    ensure_campaign_manifest(output, state)
 
     playwright = None
     context = None
     try:
         playwright, context = launch_chrome()
         login_page = prepare_login(context)
-        if args.test_one and args.test_output:
-            raise UploadError("Choose only one test mode: --test-one or --test-output.")
-        if args.test_one or args.test_output:
+        if args.test_output:
             resolve_pending(state)
-            if args.test_output:
-                run_test_output(context, login_page, output, caption, state)
-            else:
-                run_test_one(context, login_page, rejected, caption, state)
+            campaign_files = ensure_campaign_manifest(output, state)
+            run_test_output(context, login_page, campaign_files, caption, state)
         else:
-            run_full_schedule(context, login_page, rejected, output, caption, state)
+            run_full_schedule(context, login_page, output, caption, state)
         return 0
     except KeyboardInterrupt:
         print("\nInterrupted by user. Confirm any in-progress post in Instagram before resuming.")
