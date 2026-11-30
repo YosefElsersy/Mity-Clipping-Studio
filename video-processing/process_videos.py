@@ -38,8 +38,10 @@ Files whose video stream or duration cannot be verified are also moved there for
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
+from datetime import datetime, timezone
 import statistics
 import subprocess
 import sys
@@ -61,6 +63,8 @@ OUT_H = 1920
 OUT_FPS = 30
 TARGET_AR = OUT_W / OUT_H
 MIN_REEL_DURATION_SECONDS = 9.0
+PROCESSING_MANIFEST_FILE = ROOT / "processing_manifest.json"
+PROCESSING_MANIFEST_VERSION = 1
 
 
 def run_probe(path: Path) -> dict[str, Any]:
@@ -271,13 +275,89 @@ def build_filter_graph(
     return ";".join((base, graded, foreground, composite, cover, first_frame, bottom_watermark, watermark_overlay)), layout
 
 
+
+def sha256_file(path: Path) -> str:
+    """Return a content fingerprint; filenames and output renames do not matter."""
+    digest = hashlib.sha256()
+    with path.open("rb") as source_file:
+        for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def save_processing_manifest(state: dict[str, Any]) -> None:
+    """Atomically persist successful processing fingerprints."""
+    PROCESSING_MANIFEST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = PROCESSING_MANIFEST_FILE.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    temporary.replace(PROCESSING_MANIFEST_FILE)
+
+
+def load_processing_manifest() -> dict[str, Any]:
+    """Load the processing history; fail closed if legacy outputs need adoption."""
+    if not PROCESSING_MANIFEST_FILE.exists():
+        existing_outputs = [
+            item for item in OUTPUT_DIR.iterdir()
+            if item.is_file() and item.suffix.lower() in SUPPORTED_SUFFIXES
+        ] if OUTPUT_DIR.is_dir() else []
+        if existing_outputs:
+            raise RuntimeError(
+                f"Found {len(existing_outputs)} existing output video(s), but no processing manifest. "
+                "Run bootstrap_processing_manifest.py once to adopt the previously processed inputs "
+                "before using Option 2 or Option 3. No video was processed."
+            )
+        state = {
+            "version": PROCESSING_MANIFEST_VERSION,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "processed": {},
+            "legacy_adoption": None,
+        }
+        save_processing_manifest(state)
+        return state
+
+    try:
+        state = json.loads(PROCESSING_MANIFEST_FILE.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or state.get("version") != PROCESSING_MANIFEST_VERSION:
+            raise ValueError("Unsupported processing manifest version.")
+        if not isinstance(state.get("processed"), dict):
+            raise ValueError("The processed-fingerprint table is invalid.")
+        return state
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot read processing manifest {PROCESSING_MANIFEST_FILE}: {exc}. "
+            "Do not delete it until its processing history has been reviewed."
+        ) from exc
+
+
+def record_processed_source(
+    state: dict[str, Any], reel: Path, output: Path, fingerprint: str
+) -> None:
+    state.setdefault("processed", {})[fingerprint] = {
+        "source_name": reel.name,
+        "output_name": output.name,
+        "status": "processed",
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    save_processing_manifest(state)
+
+
 def output_path_for(reel: Path) -> Path:
     return OUTPUT_DIR / f"{reel.stem}_processed.mp4"
 
 
 def process_one(
-    reel: Path, args: argparse.Namespace, base_probe: dict[str, Any] | None = None
+    reel: Path,
+    args: argparse.Namespace,
+    processing_state: dict[str, Any],
+    fingerprint: str,
+    base_probe: dict[str, Any] | None = None,
 ) -> Path | None:
+    if not args.force and fingerprint in processing_state.get("processed", {}):
+        print(f"Skipping (source fingerprint already processed): {reel.name}")
+        return None
+
     output = output_path_for(reel)
     temp_output = output.with_name(f"{output.stem}.partial{output.suffix}")
     log_path = LOG_DIR / f"{reel.stem}_ffmpeg.log"
@@ -295,7 +375,8 @@ def process_one(
         )
 
     if output.exists() and not args.force:
-        print(f"Skipping (output already exists): {output.name}")
+        print(f"Skipping (matching output already exists): {output.name}")
+        record_processed_source(processing_state, reel, output, fingerprint)
         return None
 
     source_stream = first_video_stream(base_probe)
@@ -309,7 +390,7 @@ def process_one(
     graph, layout = build_filter_graph(args, key_color, source_ar, duration)
 
     cmd = [
-        "ffmpeg", "-hide_banner", "-y", "-i", str(reel), "-i", str(OVERLAY_FILE), "-i", str(COVER_FILE),
+        "ffmpeg", "-hide_banner", "-y", "-i", str(reel), "-stream_loop", "-1", "-i", str(OVERLAY_FILE), "-i", str(COVER_FILE),
         "-loop", "1", "-framerate", str(OUT_FPS), "-i", str(WATERMARK_FILE),
         "-filter_complex", graph,
         "-map", "[outv]", "-map", "0:a?",
@@ -392,6 +473,9 @@ def process_one(
     print(f"Output size: {output.stat().st_size / (1024 * 1024):.2f} MiB")
     if width != OUT_W or height != OUT_H:
         print(f"WARNING: expected {OUT_W}x{OUT_H}, got {width}x{height}.")
+
+    # Record only after FFmpeg completed and the output passed ffprobe verification.
+    record_processed_source(processing_state, reel, output, fingerprint)
     return output
 
 
@@ -502,8 +586,10 @@ def main() -> int:
 
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        processing_state = load_processing_manifest()
 
         print(f"Found {len(reels)} supported video(s) in {REELS_DIR}.")
+        print(f"Processing manifest: {len(processing_state.get('processed', {}))} source fingerprint(s) already recorded.")
         REJECTED_DIR.mkdir(parents=True, exist_ok=True)
         print(
             f"Minimum duration: {MIN_REEL_DURATION_SECONDS:.1f}s "
@@ -513,7 +599,7 @@ def main() -> int:
         # Preflight every source before selecting work. This ensures --test
         # chooses the first eligible Reel rather than accidentally selecting a
         # short file, and batch/force modes reject the same inputs consistently.
-        eligible: list[tuple[Path, dict[str, Any]]] = []
+        eligible: list[tuple[Path, dict[str, Any], str]] = []
         rejected_short = 0
         failures: list[tuple[str, str]] = []
 
@@ -540,8 +626,9 @@ def main() -> int:
                             file=sys.stderr,
                         )
                     continue
+                fingerprint = sha256_file(reel)
                 print(f"[ELIGIBLE] {reel.name}: {duration:.3f}s")
-                eligible.append((reel, probe))
+                eligible.append((reel, probe, fingerprint))
             except Exception as exc:
                 try:
                     rejected_path = move_to_rejected(reel)
@@ -559,18 +646,29 @@ def main() -> int:
                         file=sys.stderr,
                     )
 
-        selected = eligible[:1] if args.test else eligible
+        previously_processed = sum(
+            1 for _, _, fingerprint in eligible
+            if fingerprint in processing_state.get("processed", {})
+        )
+        pending = [
+            item for item in eligible
+            if args.force or item[2] not in processing_state.get("processed", {})
+        ]
+        selected = pending[:1] if args.test else pending
         print(
-            f"\nEligible: {len(eligible)} | Selected for this run: {len(selected)} "
+            f"\nEligible: {len(eligible)} | Previously processed: {previously_processed} "
+            f"| New/unprocessed: {len(pending)} | Selected for this run: {len(selected)} "
             f"| Rejected (short and moved): {rejected_short} | "
             f"Unverifiable/move/render issues: {len(failures)}"
         )
 
         completed = 0
         skipped = 0
-        for reel, probe in selected:
+        for reel, probe, fingerprint in selected:
             try:
-                result = process_one(reel, args, base_probe=probe)
+                result = process_one(
+                    reel, args, processing_state, fingerprint, base_probe=probe
+                )
                 if result is None:
                     skipped += 1
                 else:

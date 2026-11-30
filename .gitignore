@@ -99,3 +99,6 @@ state/*
 Thumbs.db
 instagram-upload/upload_state.json
 instagram-upload/*.tmp
+
+# Video-processing runtime history
+video-processing/processing_manifest.json

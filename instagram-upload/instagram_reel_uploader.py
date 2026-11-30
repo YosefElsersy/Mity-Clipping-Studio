@@ -1030,13 +1030,13 @@ def main() -> int:
     caption = ask_caption()
 
     state = load_state()
+    if not args.test_output:
+        state = choose_campaign_state(state)
+
     output = preflight(state)
     if args.plan_only:
         print("\nPLAN ONLY: no Chrome window opened and no content published.")
         return 0
-
-    if not args.test_output:
-        state = choose_campaign_state(state)
 
     if not args.test_output:
         print("\nThis run will publish up to 137 unique processed Reels from output/ in 7 batches.")
